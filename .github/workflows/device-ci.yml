@@ -1,0 +1,23 @@
+name: Device CI tests
+
+on:
+  push:
+    branches: [main]
+    paths: [device-ci/**, .github/workflows/device-ci.yml]
+  pull_request:
+    paths: [device-ci/**, .github/workflows/device-ci.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Exercise Git routing, signatures and fallback
+        working-directory: device-ci
+        run: python3 -B -m unittest -v
