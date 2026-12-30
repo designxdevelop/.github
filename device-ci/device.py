@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess as sp
 import sys
 import tempfile
@@ -116,7 +117,7 @@ def pack(sha, full, dst):
     dst.seek(0)
 
 
-def check(image, sha, before, profile):
+def check(image, sha, before, profile, *, log=None):
     if not re.fullmatch("sha256:[0-9a-f]{64}", image) or not images.available():
         raise Unavailable("start local OrbStack or use Blacksmith")
     full = profile == "git"
@@ -147,7 +148,7 @@ def check(image, sha, before, profile):
         if not re.fullmatch(r"[0-9a-f]{64}", cid):
             raise Unavailable("missing container ID")
         try:
-            sp.run([*DOCKER, "start", "-ai", cid], stdin=src, check=True, timeout=1800)
+            sp.run([*DOCKER, "start", "-ai", cid], stdin=src, stdout=log, stderr=log, check=True, timeout=1800)
             status = sp.check_output([*DOCKER, "inspect", "--format", "{{.State.Status}}:{{.State.ExitCode}}", cid],
                                      text=True, timeout=10).strip()
             if status != "exited:0":
@@ -176,12 +177,12 @@ def validate(state, sha):
         raise Unavailable("dependency inputs changed, run dxd-ci enable to refresh")
 
 
-def verified(state, sha, before):
+def verified(state, sha, before, *, log=None):
     validate(state, sha)
     info = state["definition"]
     print(f"Checking {state['repo']} {sha[:12]} offline in OrbStack…", flush=True)
     start = time.monotonic()
-    check(state["image"], sha, before, info["profile"])
+    check(state["image"], sha, before, info["profile"], log=log)
     elapsed = int(time.monotonic() - start)
     print(f"Passed {info['job']} in {elapsed}s.", flush=True)
     return elapsed
@@ -194,7 +195,18 @@ def pre_push(remote, url, lines):
             return
         state, sha, before = selected
         info = state["definition"]
-        elapsed = verified(state, sha, before)
+        # Keep successful pushes short. Show the complete failure before stopping.
+        verbose = os.getenv("DXD_CI") == "verbose"
+        output = contextlib.nullcontext() if verbose else tempfile.TemporaryFile(mode="w+", errors="replace")
+        with output as log:
+            try:
+                elapsed = verified(state, sha, before, log=log)
+            except Failed:
+                if log is not None:
+                    with contextlib.suppress(OSError, UnicodeError):
+                        log.seek(0)
+                        shutil.copyfileobj(log, sys.stderr)
+                raise
         proof = receipt.sign(KEY, state["repo"], info["workflow"], info["job"], before, sha, elapsed)
         # The variable is public data. Only the signature authorizes reuse, never access to the variable.
         sp.run(["gh", "variable", "set", "DXD_CI_RECEIPT", "--repo", state["repo"], "--body", proof],
@@ -302,6 +314,20 @@ def disable():
     print("Blacksmith only.")
 
 
+def workspace_status(root):
+    # Only report existing local enrollments. Never discover or fetch remote work.
+    folders = sorted(p for p in root.iterdir() if not p.is_symlink() and not (p / ".git").is_symlink()
+                     and (p / ".git/dxd-ci.json").is_file())
+    if not folders:
+        print("No enrolled checkouts here. Run dxd-ci inside a repository.")
+        return
+    for folder in folders:
+        result = sp.run([sys.executable, "-I", "-B", HERE / "device.py", "status"], cwd=folder,
+                        stdout=sp.PIPE, stderr=sp.STDOUT, text=True)
+        lines = result.stdout.splitlines()
+        print(f"{folder.name:<26} {lines[-1] if lines else 'Status unavailable'}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", nargs="?", default="status", choices=("status", "check", "enable", "disable", "pre-push"))
@@ -320,6 +346,13 @@ def main():
         if args.mode == "disable":
             disable()
             return
+        if not Path(".git").exists() and not os.getenv("GIT_DIR"):
+            repo = sp.run(["git", "rev-parse", "--show-toplevel"], text=True, capture_output=True, timeout=5)
+            if repo.returncode == 0:
+                os.chdir(repo.stdout.strip())
+            elif args.mode == "status":
+                workspace_status(Path.cwd())
+                return
         if not state_path().is_file():
             raise Unavailable("no local enrollment")
         state = json.loads(state_path().read_text())
@@ -332,8 +365,12 @@ def main():
         if args.mode == "status":
             if git("symbolic-ref", "-q", "HEAD").strip() != MAIN.encode():
                 raise Unavailable("only signed main pushes run locally")
-            if sha != remote and not trusted(sha, remote):
-                raise Unavailable("sync with origin/main before the next signed push")
+            if sha != remote:
+                behind = int(git("rev-list", "--count", sha + ".." + remote))
+                if behind:
+                    raise Unavailable(f"enrolled, main is {behind} behind origin/main")
+                if not trusted(sha, remote):
+                    raise Unavailable("the local commits are not a signed, linear main update")
             validate(state, sha)
             if not images.available() or not images.prepared(state["image"]):
                 raise Unavailable("start OrbStack or run dxd-ci enable to refresh")

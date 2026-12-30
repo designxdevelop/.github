@@ -2,6 +2,8 @@
 
 Push to main as usual from an enrolled Mac. A Git pre-push hook checks the committed snapshot offline in OrbStack. It sends GitHub a signed pass receipt only when the whole local check passes. The existing Blacksmith job verifies the receipt, skips just the covered work, and continues any hosted steps. There is no Actions runner, polling service, webhook, VPN or idle job waiting for the Mac.
 
+Run `dxd-ci` from the directory containing your clones to see the enrolled repositories. Successful pushes print a short result. Failures print the full log and stop the push. Use `DXD_CI=verbose git push` to follow a check live.
+
 | In a repository | Effect |
 | --- | --- |
 | `dxd-ci status` | Check the hook, signer, pinned inputs, image and OrbStack. |

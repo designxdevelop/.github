@@ -169,6 +169,42 @@ class SignedHistory(TemporaryKeys):
 
 
 class Fallback(unittest.TestCase):
+    def test_workspace_reports_only_enrolled_clones_without_changing_them(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("other", "enrolled"):
+                (root / name / ".git").mkdir(parents=True)
+            (root / "enrolled/.git/dxd-ci.json").write_text("{}")
+            output = io.StringIO()
+            with patch.object(sp, "run", return_value=sp.CompletedProcess([], 0, stdout="ready\n")) as run, \
+                    contextlib.redirect_stdout(output):
+                device.workspace_status(root)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.kwargs["cwd"], root / "enrolled")
+            self.assertEqual(run.call_args.args[0][-1], "status")
+            self.assertEqual(output.getvalue().split(), ["enrolled", "ready"])
+
+    def test_push_shows_failures_and_omits_successful_build_logs(self):
+        state = {"repo": REPO, "definition": {"workflow": "ci.yml", "job": "verify"}}
+        for failed in (True, False):
+            def check(*args, log=None):
+                print("test output", file=log)
+                if failed:
+                    raise device.Failed("failed")
+                return 1
+            out = io.StringIO()
+            with patch.dict(os.environ, {"DXD_CI": ""}), patch.object(device, "target", return_value=(state, HEAD, BASE)), \
+                    patch.object(device, "verified", side_effect=check), patch.object(receipt, "sign") as signer, \
+                    patch.object(sp, "run") as run, contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                if failed:
+                    with self.assertRaises(device.Failed):
+                        device.pre_push("origin", "", [])
+                else:
+                    device.pre_push("origin", "", [])
+                self.assertEqual("test output" in out.getvalue(), failed)
+                self.assertEqual(signer.called, not failed)
+                self.assertEqual(run.called, not failed)
+
     def test_only_reviewed_dependency_sources_are_prepared(self):
         for path, content in [
             ("package-lock.json", b'{"packages":{"x":{"resolved":"https://example.invalid/tgz"}}}'),
